@@ -759,6 +759,223 @@ func TestHandleWebFetch_Keenable(t *testing.T) {
 	}
 }
 
+// pointSpecStreamAtTestServer aims the specstream registry entry at url and
+// restores it when the test ends.
+func pointSpecStreamAtTestServer(t *testing.T, url string) {
+	t.Helper()
+	orig := providers.KnownProviders["specstream"]
+	custom := orig
+	custom.SearchURL = url + "/v1/web-search"
+	providers.KnownProviders["specstream"] = custom
+	t.Cleanup(func() {
+		providers.KnownProviders["specstream"] = orig
+	})
+}
+
+func TestSpecStreamSearchParams(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		want    string
+		wantErr bool
+	}{
+		{
+			name: "query and max_results",
+			body: `{"model":"specstream/search","query":"golang proxy","max_results":5}`,
+			want: "https://api.specstream.ai/v1/web-search?num=5&q=golang+proxy&speed=fast",
+		},
+		{
+			name: "num defaults to 10",
+			body: `{"query":"golang proxy"}`,
+			want: "https://api.specstream.ai/v1/web-search?num=10&q=golang+proxy&speed=fast",
+		},
+		{
+			name: "num capped at 20",
+			body: `{"query":"golang proxy","max_results":50}`,
+			want: "https://api.specstream.ai/v1/web-search?num=20&q=golang+proxy&speed=fast",
+		},
+		{
+			name: "prompt used when query absent",
+			body: `{"prompt":"golang proxy"}`,
+			want: "https://api.specstream.ai/v1/web-search?num=10&q=golang+proxy&speed=fast",
+		},
+		{
+			name:    "missing query",
+			body:    `{"max_results":3}`,
+			wantErr: true,
+		},
+		{
+			name:    "invalid json",
+			body:    `{`,
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := specstreamSearchParams("https://api.specstream.ai/v1/web-search", []byte(tc.body))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandleSearch_SpecStream(t *testing.T) {
+	var gotMethod, gotPath, gotAuth string
+	var gotQuery map[string][]string
+	var gotBody []byte
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotAuth = r.Method, r.URL.Path, r.Header.Get("Authorization")
+		gotQuery = r.URL.Query()
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"data":{"sources":[{"url":"https://go.dev/doc/devel/release","title":"Release History","snippet":"Go 1.27 release notes","published":"2026-08-12","highlights":["Go 1.27 is released"]}]}}`))
+	}))
+	defer upstream.Close()
+	pointSpecStreamAtTestServer(t, upstream.URL)
+
+	database, cleanup := setupMultimodalTestDB(t)
+	defer cleanup()
+	seedFetchConn(t, database, "specstream", "conn-specstream", "ss-test-key")
+
+	repo := db.NewRepo(database)
+	handler := newTestMediaHandler(repo)
+
+	body := `{"model":"specstream/search","query":"golang release","max_results":5}`
+	req := httptest.NewRequest("POST", "/v1/search", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	handler.HandleSearch(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if gotMethod != http.MethodGet || gotPath != "/v1/web-search" {
+		t.Errorf("expected GET /v1/web-search, got %s %s", gotMethod, gotPath)
+	}
+	if gotAuth != "Bearer ss-test-key" {
+		t.Errorf("expected bearer key, got %q", gotAuth)
+	}
+	if q := gotQuery["q"]; len(q) != 1 || q[0] != "golang release" {
+		t.Errorf("expected q=golang release, got %v", gotQuery["q"])
+	}
+	if n := gotQuery["num"]; len(n) != 1 || n[0] != "5" {
+		t.Errorf("expected num=5, got %v", gotQuery["num"])
+	}
+	if s := gotQuery["speed"]; len(s) != 1 || s[0] != "fast" {
+		t.Errorf("expected speed=fast, got %v", gotQuery["speed"])
+	}
+	if len(gotBody) != 0 {
+		t.Errorf("expected no request body on GET, got %q", gotBody)
+	}
+	// Results live under data.sources, not at the top level.
+	var out struct {
+		Data struct {
+			Sources []struct {
+				URL string `json:"url"`
+			} `json:"sources"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(out.Data.Sources) != 1 || out.Data.Sources[0].URL != "https://go.dev/doc/devel/release" {
+		t.Errorf("expected one source under data.sources, got %s", rec.Body.String())
+	}
+}
+
+func TestHandleSearch_SpecStreamError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPaymentRequired)
+		w.Write([]byte(`{"error":{"code":"insufficient_credit","message":"Out of credit","details":{}}}`))
+	}))
+	defer upstream.Close()
+	pointSpecStreamAtTestServer(t, upstream.URL)
+
+	database, cleanup := setupMultimodalTestDB(t)
+	defer cleanup()
+	seedFetchConn(t, database, "specstream", "conn-specstream", "ss-test-key")
+
+	repo := db.NewRepo(database)
+	handler := newTestMediaHandler(repo)
+
+	req := httptest.NewRequest("POST", "/v1/search", strings.NewReader(`{"model":"specstream/search","query":"golang"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	handler.HandleSearch(rec, req)
+
+	if rec.Code != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 from upstream, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Out of credit") {
+		t.Errorf("expected upstream error message in body, got %s", rec.Body.String())
+	}
+}
+
+func TestHandleSearch_SpecStreamInCombo(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("expected GET, got %s", r.Method)
+		}
+		if r.URL.Query().Get("q") != "golang proxy" || r.URL.Query().Get("speed") != "fast" {
+			t.Errorf("expected q=golang proxy and speed=fast, got %q", r.URL.RawQuery)
+		}
+		if body, _ := io.ReadAll(r.Body); len(body) != 0 {
+			t.Errorf("expected empty body on GET, got %q", string(body))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"data":{"sources":[]}}`))
+	}))
+	defer upstream.Close()
+	pointSpecStreamAtTestServer(t, upstream.URL)
+
+	database, cleanup := setupMultimodalTestDB(t)
+	defer cleanup()
+	seedFetchConn(t, database, "specstream", "conn-specstream", "ss-test-key")
+	if _, err := database.Exec(`CREATE TABLE IF NOT EXISTS combos (
+		id TEXT PRIMARY KEY,
+		name TEXT UNIQUE NOT NULL,
+		kind TEXT,
+		models TEXT NOT NULL,
+		strategy TEXT DEFAULT 'fallback',
+		createdAt TEXT NOT NULL,
+		updatedAt TEXT NOT NULL,
+		matchRules TEXT DEFAULT '',
+		customPrompt TEXT DEFAULT ''
+	)`); err != nil {
+		t.Fatalf("create combos table: %v", err)
+	}
+	repo := db.NewRepo(database)
+	if err := repo.CreateCombo("search-combo", "search-combo", "webSearch", `["specstream/search"]`, "fallback", ""); err != nil {
+		t.Fatalf("seed combo: %v", err)
+	}
+	handler := newTestMediaHandler(repo)
+
+	req := httptest.NewRequest("POST", "/v1/search", strings.NewReader(`{"model":"search-combo","query":"golang proxy"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	handler.HandleSearch(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 func seedFetchConn(t *testing.T, database *sql.DB, provider, id, apiKey string) {
 	t.Helper()
 	data, _ := json.Marshal(map[string]any{"apiKey": apiKey})
